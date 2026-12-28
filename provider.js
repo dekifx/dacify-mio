@@ -147,7 +147,9 @@ async function resolveMirrors({ type, tmdbId, season, episode }) {
     title: data.title || '',
     fileName: data.file_name || '',
     castUrls,
-    genToken: data.gen_token || undefined,
+    // api.php often returns gen_token=false; the site's own client falls back to
+  // the apiToken for /generate.php. Don't drop the token in that case.
+  genToken: data.gen_token || apiToken,
     apiHost: data.stream_urls_api_host || undefined,
   };
 }
@@ -171,15 +173,103 @@ async function getTokenForHost(apiHost, genToken) {
   return token || '';
 }
 
-/** Add the per-IP token to a playlist URL. */
+/**
+ * Add (or replace) the per-IP token on a playlist URL.
+ * The token must be on the variant playlists too: the player fetches each media
+ * playlist separately and does not inherit the master's query string, so a
+ * clean variant URL would get a 403.
+ */
 function attachToken(url, token) {
   if (!token) return url;
-  const sep = url.includes('?') ? '&' : '?';
-  return url + sep + 'token=' + encodeURIComponent(token);
+  try {
+    const u = new URL(url);
+    u.searchParams.set('token', token);
+    return u.href;
+  } catch (e) {
+    const sep = url.includes('?') ? '&' : '?';
+    return url + sep + 'token=' + encodeURIComponent(token);
+  }
+}
+
+/**
+ * Parse an HLS master playlist into its variants.
+ * Returns [{ url, bandwidth, resolution, label }] where url is the absolute
+ * media-playlist URL for that variant (resolved against the master URL).
+ */
+function parseMaster(text, masterUrl) {
+  const lines = text.split(/\r?\n/);
+  const variants = [];
+  let pending = null;
+  for (const line of lines) {
+    const t = line.trim();
+    if (!t) continue;
+    if (t.startsWith('#EXT-X-STREAM-INF')) {
+      pending = t;
+      continue;
+    }
+    if (t.startsWith('#') || !pending) continue;
+    // This line is the media-playlist URI for the pending variant.
+    const m = /RESOLUTION=(\d{2,4})x(\d{2,4})/.exec(pending);
+    const bw = /BANDWIDTH=(\d+)/.exec(pending);
+    const w = m ? Number(m[1]) : 0;
+    const h = m ? Number(m[2]) : 0;
+    const abs = new URL(t, masterUrl).href;
+    variants.push({
+      url: abs,
+      bandwidth: bw ? Number(bw[1]) : 0,
+      width: w,
+      height: h,
+      // Label from the larger dimension; 640x266 -> ~360p style.
+      label: w && h ? `${w}x${h}` : 'HD',
+    });
+    pending = null;
+  }
+  return variants;
+}
+
+/** Label a master playlist variant's resolution into a friendly quality string. */
+function qualityLabel(width, height) {
+  const h = height || 0;
+  if (h >= 2160) return '2160p';
+  if (h >= 1440) return '1440p';
+  if (h >= 1080) return '1080p';
+  if (h >= 720) return '720p';
+  if (h >= 480) return '480p';
+  if (h >= 360) return '360p';
+  if (h > 0) return `${h}p`;
+  return 'HD';
+}
+
+/**
+ * Fetch a mirror's master playlist and return its variants.
+ * Returns { variants: [...], masterUrl } or null if it can't be fetched/parsed.
+ * Set DACIFY_PROXY_URL to route the master fetch through a local proxy (used
+ * by tests/CI where the upstream host is Cloudflare-blocked from the runner).
+ */
+// Test-only seam (see .probe-tmp/testproxy.cjs): when DACIFY_PROXY_URL is
+// set, master fetches go through a local proxy so the chain can be exercised
+// from a host Cloudflare blocks. It reads process.env, which does not exist
+// in Nuvio's QuickJS sandbox, so it is a permanent no-op there.
+const MASTER_PROXY =
+  (typeof process !== 'undefined' && process.env && process.env.DACIFY_PROXY_URL) || '';
+
+async function probeMaster(castUrl, token) {
+  let url = attachToken(castUrl, token);
+  if (MASTER_PROXY) url = MASTER_PROXY + '/?u=' + encodeURIComponent(url);
+  const res = await fetchText(url, { Referer: url, Accept: 'application/vnd.apple.mpegurl' });
+  if (!res.ok || !res.text || !res.text.includes('#EXTM3U')) return null;
+  // Token on every variant: the player fetches media playlists separately and
+  // does not inherit the master's query string.
+  const variants = parseMaster(res.text, url).map((v) => ({
+    ...v,
+    url: attachToken(v.url, token),
+  }));
+  if (!variants.length) return null;
+  return { variants, masterUrl: url };
 }
 
 /** Map one mirror stream to a Nuvio Stream object. */
-function toNuvioStream(url, { index, quality = 'HD', title = 'Dacify', fileName = '' } = {}) {
+function toNuvioStream(url, { index, quality = 'HD', title = 'Dacify', fileName = '', mirrorLabel, variantLabel } = {}) {
   const hostLabel = (() => {
     try {
       return new URL(url).host.replace(/^www\./, '').split('.')[0];
@@ -187,8 +277,9 @@ function toNuvioStream(url, { index, quality = 'HD', title = 'Dacify', fileName 
       return 'mirror';
     }
   })();
-  const label = index === 0 ? 'Mirror 1' : `Mirror ${index + 1}`;
-  const name = [label, hostLabel, fileName.split('/').pop() || '', quality]
+  const mirror = mirrorLabel || (index === 0 ? 'Mirror 1' : `Mirror ${index + 1}`);
+  // Display name: "Mirror 1 · littlecometlab · 1080p · 1920x800"
+  const name = [mirror, hostLabel, variantLabel, quality]
     .filter(Boolean)
     .join(' · ');
 
@@ -208,7 +299,7 @@ function toNuvioStream(url, { index, quality = 'HD', title = 'Dacify', fileName 
     type: 'hls',
     quality,
     headers,
-    description: `${label} · ${hostLabel}${fileName ? ' · ' + fileName.split('/').pop() : ''}`,
+    description: `${mirror} · ${hostLabel}${variantLabel ? ' · ' + variantLabel : ''}`,
     behaviorHints: {
       bingeGroup: 'dacify',
       notWebReady: true,
@@ -238,23 +329,71 @@ async function getStreams(tmdbId, mediaType, season, episode) {
 
   const { castUrls, genToken, apiHost, title, fileName } = resolved;
 
-  // Step 4: get a per-IP token for each mirror host in parallel, then attach it.
-  // All mirrors are independent, so fetch them concurrently for speed.
-  const token = await getTokenForHost(apiHost, genToken);
+  // Step 4: get a per-IP token for the mirror host(s) in parallel. Usually all
+  // mirrors share one host (and thus one token); if they differ, we generate
+  // one per host. Mirrors are independent, so fetch them concurrently.
+  const hosts = Array.from(new Set(castUrls.map((u) => {
+    try { return new URL(u).origin; } catch (e) { return ''; }
+  }).filter(Boolean)));
+  const tokens = await Promise.all(
+    hosts.map((h) =>
+      h === apiHost ? getTokenForHost(apiHost, genToken) : getTokenForHost(h, genToken),
+    ),
+  );
+  const tokenForHost = new Map(hosts.map((h, i) => [h, tokens[i]]));
+  const token = tokenForHost.get(apiHost) || tokens[0] || '';
 
-  const streams = castUrls.map((castUrl, i) => {
-    const streamUrl = attachToken(castUrl, token);
-    // Quality label: cast_urls carry no resolution info; the master playlist
-    // exposes all variants (4K/1080p/720p/...). Mark as HD unless we can infer.
-    return toNuvioStream(streamUrl, {
-      index: i,
-      quality: 'HD',
-      title,
-      fileName,
-    });
-  });
+  // Step 5: probe each mirror's master playlist, then expand to one stream per
+  // resolution variant. Mirrors are independent — probe them in parallel so a
+  // slow one doesn't hold up the others.
+  const probed = await Promise.all(
+    castUrls.map(async (castUrl, i) => {
+      const host = (() => { try { return new URL(castUrl).origin; } catch (e) { return ''; } })();
+      const tk = tokenForHost.get(host) || token;
+      try {
+        const r = await probeMaster(castUrl, tk);
+        return r ? { castUrl, variants: r.variants, masterUrl: r.masterUrl } : null;
+      } catch (e) {
+        return null;
+      }
+    }),
+  );
+
+  const streams = [];
+  for (let i = 0; i < castUrls.length; i++) {
+    const p = probed[i];
+    if (p && p.variants.length) {
+      // One Nuvio stream per resolution variant of this mirror.
+      p.variants.forEach((v, vi) => {
+        streams.push(toNuvioStream(v.url, {
+          index: i * 100 + vi, // stable distinct index per variant
+          quality: qualityLabel(v.width, v.height),
+          title,
+          fileName,
+          mirrorLabel: mirrorLabelFor(i),
+          variantLabel: `${qualityLabel(v.width, v.height)} · ${v.label}`,
+        }));
+      });
+    } else {
+      // Fallback: master couldn't be fetched/probed. Return the master URL
+      // (player will pick the top variant) under a generic label.
+      streams.push(toNuvioStream(p ? p.masterUrl : attachToken(castUrls[i], token), {
+        index: i,
+        quality: 'HD',
+        title,
+        fileName,
+        mirrorLabel: mirrorLabelFor(i),
+        variantLabel: 'HD',
+      }));
+    }
+  }
 
   return streams;
+}
+
+/** Human mirror label for mirror index i. */
+function mirrorLabelFor(i) {
+  return i === 0 ? 'Mirror 1' : `Mirror ${i + 1}`;
 }
 
 module.exports = { getStreams };
