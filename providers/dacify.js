@@ -286,9 +286,10 @@ function toNuvioStream(url, { index, quality = 'HD', title = 'Dacify', fileName 
   const headers = {
     'Accept-Encoding': 'identity',
     'User-Agent': UA,
-    // The mirror host expects the token as a query param; we already baked it
-    // into `url`. Forward a sane Referer so the segment requests authenticate.
-    Referer: url,
+    // Mirror host expects the token as a query param (already baked into `url`).
+    // Send the mirror's own origin as Referer/Origin; some hosts 403 otherwise.
+    Referer: (() => { try { return new URL(url).origin + '/'; } catch (e) { return url; } })(),
+    Origin: (() => { try { return new URL(url).origin; } catch (e) { return ''; } })(),
   };
 
   return {
