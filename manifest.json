@@ -1,17 +1,20 @@
 {
   "name": "dacify-nuvio",
   "version": "1.0.0",
-  "description": "Nuvio plugin: streams from dacify.net — all mirrors, all resolutions, resolved entirely client-side in QuickJS.",
-  "author": "Deki",
   "scrapers": [
     {
       "id": "dacify",
       "name": "Dacify",
-      "filename": "provider.js",
+      "description": "Dacify streams via VidSrc mirrors, resolved fully client-side. Every mirror and every resolution.",
+      "version": "1.0.0",
+      "author": "Deki",
       "supportedTypes": ["movie", "tv"],
+      "filename": "providers/dacify.js",
       "enabled": true,
-      "contentLanguage": "en",
-      "logo": "https://dacify.net/logo.png"
+      "hasSettings": false,
+      "formats": ["m3u8"],
+      "logo": "https://dacify.net/logo.png",
+      "contentLanguage": ["en"]
     }
   ]
 }
