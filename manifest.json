@@ -1,0 +1,26 @@
+{
+  "name": "dacify-nuvio",
+  "version": "1.0.0",
+  "description": "Nuvio plugin: streams from dacify.net — all mirrors, all resolutions, resolved via the dacify addon.",
+  "author": "Deki",
+  "scrapers": [
+    {
+      "id": "dacify",
+      "name": "Dacify",
+      "filename": "provider.js",
+      "supportedTypes": ["movie", "tv"],
+      "enabled": true,
+      "contentLanguage": "en",
+      "logo": "https://dacify.net/logo.png",
+      "config": [
+        {
+          "key": "addonBase",
+          "label": "Dacify addon base URL",
+          "type": "text",
+          "default": "http://192.168.1.172:7000",
+          "description": "Base URL of the running stremio-dacify-addon (Node.js). Streams are resolved there and returned as direct HLS playlist URLs."
+        }
+      ]
+    }
+  ]
+}
